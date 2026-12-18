@@ -74,4 +74,8 @@ std::string extract_chat_text(const json& response);
 // backend-agnostic RouteContext the routing engine can evaluate.
 RouteContext build_route_context(const json& request_json, const std::string& model_name);
 
+// Routing inputs stay with the router: some providers refuse a request that carries
+// `metadata`. An emptied `metadata` is removed too.
+void erase_routing_metadata(json& request_json, const std::vector<std::string>& keys);
+
 } // namespace lemon

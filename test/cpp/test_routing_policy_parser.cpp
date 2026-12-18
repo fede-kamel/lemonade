@@ -591,6 +591,37 @@ static void test_collect_policy_helper_models() {
     }
 }
 
+static void test_collect_policy_metadata_keys() {
+    {
+        RoutePolicy policy = lemon::parse_route_policy_collection(fixture("l1_metadata.json"));
+        check("metadata keys are the sorted, de-duplicated keys the rules read",
+              lemon::collect_policy_metadata_keys(policy) ==
+                  std::vector<std::string>{"consent", "task_class"});
+    }
+
+    {
+        json doc = fixture("l1_metadata.json");
+        doc["routing"]["rules"] = json::parse(R"([{
+            "id": "escalate",
+            "match": {"all": [
+                {"keywords_any": ["deploy"], "metadata": {"key": "agent_steps", "gte": 4}},
+                {"not": {"metadata": {"key": "tool_error_streak", "lte": 1}}}
+            ]},
+            "route_to": "vllm.qwen3-32b"
+        }])");
+        RoutePolicy policy = lemon::parse_route_policy_collection(doc);
+        check("metadata keys are found under all/not and beside another condition",
+              lemon::collect_policy_metadata_keys(policy) ==
+                  std::vector<std::string>{"agent_steps", "tool_error_streak"});
+    }
+
+    {
+        RoutePolicy policy = lemon::parse_route_policy_collection(fixture("l1_keywords.json"));
+        check("a policy with no metadata condition reads no metadata keys",
+              lemon::collect_policy_metadata_keys(policy).empty());
+    }
+}
+
 int main() {
     test_parse_keywords_fixture_and_route();
     test_component_resolver_canonicalizes_policy();
@@ -601,6 +632,7 @@ int main() {
     test_on_truncation_validation();
     test_schema_parser_key_parity();
     test_collect_policy_helper_models();
+    test_collect_policy_metadata_keys();
 
     if (g_failures == 0) {
         std::printf("All routing policy parser tests passed.\n");

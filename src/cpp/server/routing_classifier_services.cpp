@@ -593,6 +593,20 @@ RouteContext build_route_context(const json& request_json, const std::string& mo
     return ctx;
 }
 
+void erase_routing_metadata(json& request_json, const std::vector<std::string>& keys) {
+    const auto metadata = request_json.find("metadata");
+    if (metadata == request_json.end() || !metadata->is_object()) {
+        return;
+    }
+    bool erased = false;
+    for (const auto& key : keys) {
+        erased = metadata->erase(key) != 0 || erased;
+    }
+    if (erased && metadata->empty()) {
+        request_json.erase(metadata);
+    }
+}
+
 namespace {
 
 template <typename T>

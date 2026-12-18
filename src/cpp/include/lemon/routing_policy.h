@@ -533,6 +533,9 @@ struct RoutePolicy {
 // residency when selected, not as helpers.
 std::vector<std::string> collect_policy_helper_models(const RoutePolicy& policy);
 
+// Sorted, de-duplicated keys that the rules' `metadata` conditions read.
+std::vector<std::string> collect_policy_metadata_keys(const RoutePolicy& policy);
+
 // The routing engine. The CONSTRUCTOR SIGNATURE is frozen here. The constructor
 // compiles every rule's MatchExpr into an immutable Condition tree (via
 // compile_match_expr + the classifier/deterministic LeafFactory); route()

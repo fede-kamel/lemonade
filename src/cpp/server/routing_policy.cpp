@@ -1977,6 +1977,35 @@ std::vector<std::string> collect_policy_helper_models(const RoutePolicy& policy)
     return {unique.begin(), unique.end()};
 }
 
+namespace {
+
+void collect_metadata_keys(const MatchExpr& expr, std::set<std::string>& keys) {
+    if (expr.op != MatchExpr::Op::Leaf) {
+        for (const auto& child : expr.children) {
+            collect_metadata_keys(child, keys);
+        }
+        return;
+    }
+    const auto spec = expr.leaf.find("metadata");
+    if (spec == expr.leaf.end() || !spec->is_object()) {
+        return;
+    }
+    const auto key = spec->find("key");
+    if (key != spec->end() && key->is_string()) {
+        keys.insert(key->get<std::string>());
+    }
+}
+
+} // namespace
+
+std::vector<std::string> collect_policy_metadata_keys(const RoutePolicy& policy) {
+    std::set<std::string> keys;
+    for (const auto& rule : policy.rules) {
+        collect_metadata_keys(rule.match, keys);
+    }
+    return {keys.begin(), keys.end()};
+}
+
 LeafFactory make_leaf_factory(const std::map<std::string, ClassifierPtr>& classifiers,
                               NamedLeafFactories deterministic_factories) {
     return [classifiers, deterministic_factories = std::move(deterministic_factories)](

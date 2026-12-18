@@ -94,6 +94,11 @@ which `min_chars` would see as 5 bytes. Bounds are inclusive and counted in
 bytes; images and audio contribute nothing. Sizing a bound against a context
 window, estimate ~4 bytes per token.
 
+A `metadata` key that a rule reads is an input to the router and is not sent
+on to the model the router selects. Once nothing else is left in `metadata`,
+the field itself is dropped from the request. Keys that no rule reads are
+sent on unchanged.
+
 **Model-backed:**
 
 | Type | Meaning |

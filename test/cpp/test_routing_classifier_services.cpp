@@ -1097,6 +1097,39 @@ static void test_build_route_context_expected_output_tokens_absent_when_unset() 
           !ctx.params.expected_output_tokens.has_value());
 }
 
+static void test_erase_routing_metadata_keeps_keys_no_condition_reads() {
+    json request = {{"model", "router"},
+                    {"metadata", {{"agent_steps", "6"}, {"trace_id", "abc"}}}};
+    lemon::erase_routing_metadata(
+        request, std::vector<std::string>{"agent_steps", "tool_error_streak"});
+    check("erase_routing_metadata: only the keys a condition reads are removed",
+          request["metadata"] == json{{"trace_id", "abc"}});
+}
+
+static void test_erase_routing_metadata_drops_emptied_metadata() {
+    json request = {{"model", "router"},
+                    {"metadata", {{"agent_steps", "6"}, {"tool_error_streak", 3}}}};
+    lemon::erase_routing_metadata(
+        request, std::vector<std::string>{"agent_steps", "tool_error_streak"});
+    check("erase_routing_metadata: metadata goes once it holds nothing else",
+          request == json{{"model", "router"}});
+}
+
+static void test_erase_routing_metadata_leaves_other_requests_alone() {
+    const std::vector<std::string> keys{"agent_steps"};
+    for (const json& sent : {
+             json{{"model", "router"}},
+             json{{"model", "router"}, {"metadata", json::object()}},
+             json{{"model", "router"}, {"metadata", "not-an-object"}},
+             json{{"model", "router"}, {"metadata", {{"trace_id", "abc"}}}},
+         }) {
+        json request = sent;
+        lemon::erase_routing_metadata(request, keys);
+        check("erase_routing_metadata: a request with no routing key is unchanged",
+              request == sent);
+    }
+}
+
 static void test_build_route_context_ignores_non_positive_or_non_integer_max_tokens() {
     json zero_request = {
         {"model", "router"},
@@ -1395,6 +1428,9 @@ int main() {
     test_build_route_context_reads_max_output_tokens_for_responses();
     test_build_route_context_expected_output_tokens_absent_when_unset();
     test_build_route_context_ignores_non_positive_or_non_integer_max_tokens();
+    test_erase_routing_metadata_keeps_keys_no_condition_reads();
+    test_erase_routing_metadata_drops_emptied_metadata();
+    test_erase_routing_metadata_leaves_other_requests_alone();
     test_estimated_cost_attached_on_matched_rule();
     test_estimated_cost_attached_on_default();
     test_estimated_cost_omitted_when_candidate_has_no_cost_data();

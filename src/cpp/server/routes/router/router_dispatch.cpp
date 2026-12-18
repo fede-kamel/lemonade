@@ -98,6 +98,7 @@ std::optional<RouterDispatchResult> router_dispatch(ServerContext& ctx, std::str
                             << result.selected_model << "'" << std::endl;
         body[model_loading::kModel.name] = result.selected_model;
         body.erase(openai::text::kRouteTrace.name);
+        erase_routing_metadata(body, collect_policy_metadata_keys(*info.route_policy));
         model = result.selected_model;
         return result;
     } catch (const RouterResidencyConflictException&) {

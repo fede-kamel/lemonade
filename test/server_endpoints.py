@@ -2295,7 +2295,7 @@ class EndpointTests(ServerTestBase):
             )
 
     def _start_mock_cloud_provider(
-        self, upstream_ids, chat_handler=None, sse_chunks=None
+        self, upstream_ids, chat_handler=None, sse_chunks=None, received=None
     ):
         """Spin up an in-process OpenAI-compatible mock provider.
 
@@ -2304,7 +2304,8 @@ class EndpointTests(ServerTestBase):
         endpoint emits each chunk as an SSE `data:` line (the caller is
         responsible for shaping each chunk as OpenAI-compat JSON) and
         terminates with `data: [DONE]\n\n`. Otherwise it falls back to
-        the non-streaming chat_handler(body) -> dict shape. Returns
+        the non-streaming chat_handler(body) -> dict shape. Every chat
+        request body is appended to `received` when a list is passed. Returns
         (base_url, stop_fn). The base URL ends with /v1.
         """
         import json as _json
@@ -2343,6 +2344,8 @@ class EndpointTests(ServerTestBase):
                     parsed = _json.loads(body or b"{}")
                 except _json.JSONDecodeError:
                     parsed = {}
+                if received is not None:
+                    received.append(parsed)
                 if sse_chunks is not None and parsed.get("stream") is True:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -5027,6 +5030,183 @@ class EndpointTests(ServerTestBase):
             print(f"[OK] collection.router route_trace returned Decision trace")
         finally:
             self._cleanup_router_collection(canonical_name)
+
+    def test_021zia_router_collection_keeps_routing_metadata_from_candidate(self):
+        """A metadata key that a policy condition reads steers the router and
+        is not passed on: the candidate gets the request without it, and with no
+        `metadata` at all once nothing else is in it. Some providers refuse a
+        request that carries `metadata`. A key no condition reads is passed on."""
+        suffix = uuid.uuid4().hex[:8]
+        provider = "testroutermeta"
+        upstream_id = "vendor/meta-model"
+        cloud_model = f"{provider}.{upstream_id}"
+        canonical_name = f"user.RouterMeta-{suffix}"
+        public_name = canonical_name[5:]
+        received = []
+
+        def chat_response(req):
+            return {
+                "id": "cmpl-meta-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": req.get("model", upstream_id),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "pong"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+
+        sse_chunks = [
+            {
+                "id": "cmpl-meta-1",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"content": "pong"}}],
+            },
+            {
+                "id": "cmpl-meta-1",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            },
+        ]
+        base_url, stop_provider = self._start_mock_cloud_provider(
+            [upstream_id],
+            chat_handler=chat_response,
+            sse_chunks=sse_chunks,
+            received=received,
+        )
+        try:
+            resp = requests.post(
+                f"{self.base_url}/install",
+                json={"backend": "cloud", "provider": provider, "base_url": base_url},
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            resp = requests.post(
+                f"{self.base_url}/cloud/auth",
+                json={
+                    "provider": provider,
+                    "api_key": "dummy-key",
+                    "allow_insecure_http": True,
+                },
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(resp.json()["models_discovered"], 1)
+
+            resp = requests.post(
+                f"{self.base_url}/pull",
+                json={
+                    "model_name": canonical_name,
+                    "version": "1",
+                    "recipe": "collection.router",
+                    "components": [cloud_model],
+                    "routing": {
+                        "candidates": [cloud_model],
+                        "default_model": cloud_model,
+                        "rules": [
+                            {
+                                "id": "escalate-after-stalls",
+                                "match": {
+                                    "all": [
+                                        {
+                                            "metadata": {
+                                                "key": "agent_steps",
+                                                "gte": 4,
+                                            }
+                                        },
+                                        {
+                                            "metadata": {
+                                                "key": "tool_error_streak",
+                                                "gte": 2,
+                                            }
+                                        },
+                                    ]
+                                },
+                                "route_to": cloud_model,
+                            }
+                        ],
+                    },
+                },
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+
+            signals = {"agent_steps": "6", "tool_error_streak": "3"}
+            for sent, expected_rule, expected_forwarded in (
+                (signals, "escalate-after-stalls", None),
+                (
+                    {**signals, "trace_id": "abc"},
+                    "escalate-after-stalls",
+                    {"trace_id": "abc"},
+                ),
+                ({"agent_steps": "1"}, "default", None),
+                ({"trace_id": "abc"}, "default", {"trace_id": "abc"}),
+            ):
+                for stream in (False, True):
+                    case = f"sent {sent}, stream={stream}"
+                    received.clear()
+                    with requests.post(
+                        f"{self.base_url}/chat/completions",
+                        json={
+                            "model": public_name,
+                            "messages": [{"role": "user", "content": "ping"}],
+                            "metadata": sent,
+                            "stream": stream,
+                        },
+                        stream=stream,
+                        timeout=TIMEOUT_MODEL_OPERATION,
+                    ) as resp:
+                        self.assertEqual(resp.status_code, 200, case)
+                        self.assertEqual(
+                            resp.headers.get("x-lemonade-route"), expected_rule, case
+                        )
+                        self.assertIn("pong", resp.text, case)
+                    self.assertEqual(len(received), 1, case)
+                    self.assertEqual(
+                        received[0].get("metadata"), expected_forwarded, case
+                    )
+
+            received.clear()
+            resp = requests.post(
+                f"{self.base_url}/chat/completions",
+                json={
+                    "model": cloud_model,
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "metadata": signals,
+                },
+                timeout=TIMEOUT_MODEL_OPERATION,
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            self.assertEqual(
+                received[0].get("metadata"),
+                signals,
+                "a request that names the model itself is forwarded as sent",
+            )
+            print("[OK] collection.router kept its metadata keys from the candidate")
+        finally:
+            for method, endpoint, body in (
+                ("post", "/delete", {"model_name": canonical_name}),
+                ("delete", f"/cloud/auth/{provider}", None),
+                ("post", "/uninstall", {"backend": "cloud", "provider": provider}),
+            ):
+                try:
+                    requests.request(
+                        method,
+                        f"{self.base_url}{endpoint}",
+                        json=body,
+                        timeout=TIMEOUT_DEFAULT,
+                    )
+                except Exception:
+                    pass
+            stop_provider()
 
     def test_021zs_routing_validate_deterministic_match(self):
         """/routing/validate runs an ad-hoc (unregistered) policy document and
