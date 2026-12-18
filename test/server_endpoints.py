@@ -2295,7 +2295,7 @@ class EndpointTests(ServerTestBase):
             )
 
     def _start_mock_cloud_provider(
-        self, upstream_ids, chat_handler=None, sse_chunks=None
+        self, upstream_ids, chat_handler=None, sse_chunks=None, received=None
     ):
         """Spin up an in-process OpenAI-compatible mock provider.
 
@@ -2304,7 +2304,8 @@ class EndpointTests(ServerTestBase):
         endpoint emits each chunk as an SSE `data:` line (the caller is
         responsible for shaping each chunk as OpenAI-compat JSON) and
         terminates with `data: [DONE]\n\n`. Otherwise it falls back to
-        the non-streaming chat_handler(body) -> dict shape. Returns
+        the non-streaming chat_handler(body) -> dict shape. Every chat
+        request body is appended to `received` when a list is passed. Returns
         (base_url, stop_fn). The base URL ends with /v1.
         """
         import json as _json
@@ -2343,6 +2344,8 @@ class EndpointTests(ServerTestBase):
                     parsed = _json.loads(body or b"{}")
                 except _json.JSONDecodeError:
                     parsed = {}
+                if received is not None:
+                    received.append(parsed)
                 if sse_chunks is not None and parsed.get("stream") is True:
                     self.send_response(200)
                     self.send_header("Content-Type", "text/event-stream")
@@ -2815,6 +2818,117 @@ class EndpointTests(ServerTestBase):
                 timeout=TIMEOUT_DEFAULT,
             )
         print("[OK] Streaming chat through cloud provider round-trips SSE")
+
+    def test_012n_cloud_forwards_the_token_limit_the_client_sent(self):
+        """A cloud provider gets `max_tokens` or `max_completion_tokens` as the
+        client sent it, and never one added for the other. Some providers
+        refuse a request that carries both, and some models refuse
+        `max_tokens`."""
+        provider = "testlimit"
+        upstream_id = "vendor/limit-model"
+        public_name = f"{provider}.{upstream_id}"
+        received = []
+        limit_keys = ("max_tokens", "max_completion_tokens")
+
+        def chat_response(req):
+            return {
+                "id": "cmpl-limit-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": req.get("model", upstream_id),
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "pong"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+
+        sse_chunks = [
+            {
+                "id": "cmpl-limit-1",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {"content": "pong"}}],
+            },
+            {
+                "id": "cmpl-limit-1",
+                "object": "chat.completion.chunk",
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            },
+        ]
+        base_url, stop_provider = self._start_mock_cloud_provider(
+            [upstream_id],
+            chat_handler=chat_response,
+            sse_chunks=sse_chunks,
+            received=received,
+        )
+        try:
+            resp = requests.post(
+                f"{self.base_url}/install",
+                json={"backend": "cloud", "provider": provider, "base_url": base_url},
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+            resp = requests.post(
+                f"{self.base_url}/cloud/auth",
+                json={
+                    "provider": provider,
+                    "api_key": "dummy-key",
+                    "allow_insecure_http": True,
+                },
+                timeout=TIMEOUT_DEFAULT,
+            )
+            self.assertEqual(resp.status_code, 200, resp.text)
+
+            for sent, stream in (
+                ({"max_completion_tokens": 7}, False),
+                ({"max_completion_tokens": 7}, True),
+                ({"max_tokens": 7}, False),
+                ({"max_tokens": 7}, True),
+                ({}, False),
+            ):
+                case = f"sent {sent}, stream={stream}"
+                received.clear()
+                with requests.post(
+                    f"{self.base_url}/chat/completions",
+                    json={
+                        "model": public_name,
+                        "messages": [{"role": "user", "content": "ping"}],
+                        "stream": stream,
+                        **sent,
+                    },
+                    stream=stream,
+                    timeout=TIMEOUT_MODEL_OPERATION,
+                ) as resp:
+                    self.assertEqual(resp.status_code, 200, case)
+                    self.assertIn("pong", resp.text, case)
+                self.assertEqual(len(received), 1, case)
+                forwarded = {
+                    key: received[0][key] for key in limit_keys if key in received[0]
+                }
+                self.assertEqual(forwarded, sent, case)
+            print("[OK] cloud forwarded the token limit as the client sent it")
+        finally:
+            for method, endpoint, body in (
+                ("delete", f"/cloud/auth/{provider}", None),
+                ("post", "/uninstall", {"backend": "cloud", "provider": provider}),
+            ):
+                try:
+                    requests.request(
+                        method,
+                        f"{self.base_url}{endpoint}",
+                        json=body,
+                        timeout=TIMEOUT_DEFAULT,
+                    )
+                except Exception:
+                    pass
+            stop_provider()
 
     def test_012g_install_rejects_bad_provider_name(self):
         """Provider names must be [a-z0-9_-]+ lowercase. Uppercase ('Fireworks'

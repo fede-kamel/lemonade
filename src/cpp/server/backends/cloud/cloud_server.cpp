@@ -6,7 +6,6 @@
 #include "lemon/runtime_config.h"
 #include "lemon/streaming_proxy.h"
 #include "lemon/utils/http_client.h"
-#include "lemon/utils/json_utils.h"
 #include "lemon/utils/session_utils.h"
 #include <algorithm>
 #include <cctype>
@@ -1069,7 +1068,6 @@ std::string CloudServer::insecure_http_sse() const {
 json CloudServer::rewrite_model_field(const json& request) const {
     json modified = request;
     modified["model"] = upstream_model_;
-    utils::JsonUtils::add_legacy_max_tokens_alias(modified);
     return modified;
 }
 
@@ -1219,7 +1217,6 @@ void CloudServer::forward_streaming_request(const std::string& endpoint,
     try {
         json req = json::parse(request_body);
         req["model"] = upstream_model_;
-        utils::JsonUtils::add_legacy_max_tokens_alias(req);
         if (sse && (suffix == "/chat/completions" || suffix == "/completions")) {
             json& stream_options = req["stream_options"];
             if (!stream_options.is_object()) {
